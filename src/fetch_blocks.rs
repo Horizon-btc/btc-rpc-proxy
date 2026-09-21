@@ -20,7 +20,6 @@ use bitcoin::{
 use futures::FutureExt;
 use hyper::body::Bytes;
 use socks::Socks5Stream;
-use tokio::sync::broadcast;
 
 use crate::any_block::{AnyBlock, AnyHeader, SegwitStatus};
 use crate::client::{
