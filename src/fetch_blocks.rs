@@ -30,9 +30,6 @@ use crate::rpc_methods::{
 };
 use crate::state::{State, TorState};
 
-// Knots withholds post-fork blocks from requesters missing this bit.
-const NODE_BLAKE2B: u64 = 1 << 28;
-
 fn ver_ack(magic: u32) -> RawNetworkMessage {
     RawNetworkMessage {
         magic,
@@ -40,12 +37,16 @@ fn ver_ack(magic: u32) -> RawNetworkMessage {
     }
 }
 
-fn version_message(magic: u32) -> RawNetworkMessage {
+/// The handshake carries `services`, which is NODE_BLAKE2B exactly when the local node
+/// advertises it (`NetworkParams::services`). Knots on the BLAKE2b chain withholds post-fork
+/// blocks from a peer without that bit; a node on the SHA256 chain is told nothing about a chain
+/// it does not follow. Never a block-serving bit: the proxy serves no blocks to peers.
+fn version_message(magic: u32, services: ServiceFlags) -> RawNetworkMessage {
     use std::time::SystemTime;
     RawNetworkMessage {
         magic,
         payload: NetworkMessage::Version(VersionMessage::new(
-            ServiceFlags::from(NODE_BLAKE2B),
+            services,
             SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .unwrap()
@@ -228,7 +229,7 @@ impl BitcoinPeerConnection {
                 if let Err(e) = stream.set_nodelay() {
                     warn!(state.logger, "failed to set TCP_NODELAY"; "error" => %e);
                 }
-                version_message(network.magic).consensus_encode(&mut stream)?;
+                version_message(network.magic, network.services).consensus_encode(&mut stream)?;
                 stream.flush()?;
                 let _ =
                     bitcoin::network::message::RawNetworkMessage::consensus_decode(&mut stream)?; // version
@@ -590,12 +591,17 @@ mod tests {
         }
     }
 
+    /// NODE_BLAKE2B to a BLAKE2b node, nothing to a SHA256 one, and never a block-serving bit.
     #[test]
-    fn version_announces_blake2b_support_without_block_serving() {
-        let NetworkMessage::Version(version) = version_message(0xDAB5BFFA).payload else {
-            panic!("expected version message");
-        };
-        assert_eq!(version.services.to_u64(), 1 << 28);
+    fn version_announces_the_services_it_is_given_and_nothing_else() {
+        use bitcoin::network::constants::ServiceFlags;
+        for services in [ServiceFlags::NONE, ServiceFlags::from(1 << 28)] {
+            let NetworkMessage::Version(version) = version_message(0xDAB5BFFA, services).payload
+            else {
+                panic!("expected version message");
+            };
+            assert_eq!(version.services, services);
+        }
     }
 
     fn frame(magic: u32, command: &'static str, payload: &[u8]) -> Vec<u8> {

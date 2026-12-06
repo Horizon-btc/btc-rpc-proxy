@@ -140,6 +140,7 @@ mod tests {
             max_peer_concurrency: None,
             network: tokio::sync::OnceCell::new(),
             block_cache: BlockCache::new(0),
+            in_flight: Default::default(),
         }
         .arc()
     }
