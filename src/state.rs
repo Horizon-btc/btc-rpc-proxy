@@ -24,7 +24,7 @@ pub struct TorState {
     pub only: bool,
 }
 
-/// What the p2p handshake needs to know about the chain bitcoind is on.
+/// Peer connection and block validation parameters for the node's chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NetworkParams {
     /// The four bytes every p2p message starts with, read as a little-endian
@@ -34,24 +34,18 @@ pub struct NetworkParams {
     pub magic: u32,
     /// Port to assume when `getpeerinfo` reports a peer address without one.
     pub default_peer_port: u16,
-    /// What the proxy advertises in its `version` message. Knots 29.4.3 on the
-    /// BLAKE2b chain serves nothing past the chain split (block 961631) to a
-    /// peer without NODE_BLAKE2B, and silently: a `getdata` for a later block
-    /// gets no reply at all (knots 18430434ab, "Hide (approaching) BLAKE2b
-    /// blocks from stale peers"). Advertising nothing, as upstream does, left
-    /// every such block unfetchable once a node's peers had upgraded. So this
-    /// is NODE_BLAKE2B when the node itself advertises it, and NONE otherwise.
+    pub(crate) custom_deployments: bool,
+    /// What the proxy advertises in its `version` message: NODE_BLAKE2B when the node itself
+    /// advertises it, and nothing otherwise. Knots on the BLAKE2b chain sends nothing past the
+    /// split to a peer without the bit, and silently; a SHA256 node has no use for it.
     pub services: ServiceFlags,
 }
 
-/// NODE_BLAKE2B, the service bit a BLAKE2b-chain Knots node advertises
-/// (`protocol.h`).
+/// NODE_BLAKE2B, the service bit a BLAKE2b-chain Knots node advertises (`protocol.h`).
 pub const NODE_BLAKE2B: u64 = 1 << 28;
 
-/// The services to advertise to peers, given the node's own `localservices`
-/// from `getnetworkinfo`: NODE_BLAKE2B if the node carries it, nothing
-/// otherwise. An unreadable value is treated as nothing, which is what the
-/// proxy advertised before, rather than failing every fetch.
+/// The services to advertise to peers, given the node's own `localservices` from
+/// `getnetworkinfo`: NODE_BLAKE2B if the node carries it, nothing otherwise.
 pub fn p2p_services(localservices: &str) -> Result<ServiceFlags, std::num::ParseIntError> {
     let local = u64::from_str_radix(localservices.trim_start_matches("0x"), 16)?;
     Ok(if local & NODE_BLAKE2B != 0 {
@@ -74,37 +68,26 @@ impl NetworkParams {
     /// which is what `getblockchaininfo` reports and what `-chain=` accepts.
     /// The magic and port for each are `kernel/chainparams.cpp`.
     pub fn from_blockchain_info(info: &BlockchainInfo) -> Result<Self, NetworkError> {
-        Ok(match &*info.chain {
-            "main" => NetworkParams {
-                magic: 0xD9B4BEF9,
-                default_peer_port: 8333,
-                services: ServiceFlags::NONE,
-            },
-            "test" => NetworkParams {
-                magic: 0x0709110B,
-                default_peer_port: 18333,
-                services: ServiceFlags::NONE,
-            },
-            "testnet4" => NetworkParams {
-                magic: 0x283F161C,
-                default_peer_port: 48333,
-                services: ServiceFlags::NONE,
-            },
-            "signet" => NetworkParams {
-                magic: signet_magic(
+        let (magic, default_peer_port) = match info.chain.as_str() {
+            "main" => (0xD9B4BEF9, 8333),
+            "test" => (0x0709110B, 18333),
+            "testnet4" => (0x283F161C, 48333),
+            "signet" => (
+                signet_magic(
                     info.signet_challenge
                         .as_ref()
                         .ok_or(NetworkError::MissingSignetChallenge)?,
                 ),
-                default_peer_port: 38333,
-                services: ServiceFlags::NONE,
-            },
-            "regtest" => NetworkParams {
-                magic: 0xDAB5BFFA,
-                default_peer_port: 18444,
-                services: ServiceFlags::NONE,
-            },
+                38333,
+            ),
+            "regtest" => (0xDAB5BFFA, 18444),
             other => return Err(NetworkError::UnknownChain(other.to_owned())),
+        };
+        Ok(Self {
+            magic,
+            default_peer_port,
+            custom_deployments: info.chain == "regtest",
+            services: ServiceFlags::NONE,
         })
     }
 }
@@ -181,7 +164,9 @@ impl State {
                     .await?
                     .into_result()?;
                 let mut params = NetworkParams::from_blockchain_info(&info)?;
-                let net = self
+                // An unreadable answer is treated as nothing, which is what the proxy advertised
+                // before, rather than failing every fetch.
+                params.services = match self
                     .rpc_client
                     .call(&RpcRequest {
                         jsonrpc: None,
@@ -189,18 +174,22 @@ impl State {
                         method: GetNetworkInfo,
                         params: [],
                     })
-                    .await?
-                    .into_result()?;
-                params.services = p2p_services(&net.localservices).unwrap_or_else(|e| {
-                    warn!(self.logger, "could not read the node's localservices, advertising none";
-                        "localservices" => net.localservices.as_str(), "error" => %e);
-                    ServiceFlags::NONE
-                });
+                    .await
+                    .map_err(Error::from)
+                    .and_then(|r| r.into_result().map_err(Error::from))
+                    .and_then(|n| p2p_services(&n.localservices).map_err(Error::from))
+                {
+                    Ok(services) => services,
+                    Err(e) => {
+                        warn!(self.logger, "could not read the node's services; advertising none"; "error" => %e);
+                        ServiceFlags::NONE
+                    }
+                };
                 info!(self.logger, "took p2p parameters from bitcoind";
                     "chain" => info.chain.as_str(),
                     "magic" => format!("{:08x}", params.magic),
                     "default_peer_port" => params.default_peer_port,
-                    "services" => format!("{:016x}", params.services.to_u64()));
+                    "services" => format!("{:#x}", params.services.to_u64()));
                 Ok::<_, Error>(params)
             })
             .await
@@ -233,10 +222,11 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::{p2p_services, NetworkError, NetworkParams, NODE_BLAKE2B};
+    use crate::rpc_methods::BlockchainInfo;
     use bitcoin::network::constants::ServiceFlags;
 
-    /// The `localservices` the two chains' nodes report, from live nodes: Knots
-    /// 29.4.3 on the BLAKE2b chain, pruned, and a pruned SHA256 Knots.
+    /// The `localservices` the two chains' nodes report, from live nodes: Knots on the BLAKE2b
+    /// chain, pruned, and a pruned SHA256 Knots.
     #[test]
     fn advertises_blake2b_exactly_when_the_node_does() {
         assert_eq!(
@@ -254,8 +244,8 @@ mod tests {
         assert!(p2p_services("not hex").is_err());
     }
 
-    /// The chain alone says nothing about the service bit; it comes from
-    /// `getnetworkinfo`, so a fresh parse starts with nothing.
+    /// The chain alone says nothing about the service bit; it comes from `getnetworkinfo`, so a
+    /// fresh parse starts with nothing.
     #[test]
     fn chain_params_start_with_no_services() {
         assert_eq!(
@@ -263,7 +253,6 @@ mod tests {
             ServiceFlags::NONE
         );
     }
-    use crate::rpc_methods::BlockchainInfo;
 
     fn params(json: &str) -> Result<NetworkParams, NetworkError> {
         let info: BlockchainInfo = serde_json::from_str(json).expect("failed to parse");

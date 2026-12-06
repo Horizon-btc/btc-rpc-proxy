@@ -1,7 +1,7 @@
 use bitcoin::hash_types::{BlockHash, Txid};
 use linear_map::set::LinearSet;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::client::RpcMethod;
 use crate::util::{Either, HexBytes};
@@ -77,55 +77,22 @@ impl<'de> Deserialize<'de> for GetBlockHeader {
 }
 
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct GetBlockHeaderResult {
-    pub hash: bitcoin::BlockHash,
-    /// Signed, because Core returns **-1** for a header that is not on the main
-    /// chain. As `u32` this failed to deserialize and surfaced as "can't be
-    /// parsed as json", which is a confusing way to learn a block was reorged
-    /// out. Both callers of this struct go through `getblockheader` with
-    /// verbose set, so both could hit it.
+    /// Negative when the header is not on the active chain.
     pub confirmations: i32,
-    pub height: usize,
-    pub version: i32,
-    pub version_hex: Option<HexBytes>,
-    pub merkleroot: bitcoin::TxMerkleNode,
     pub time: usize,
-    pub mediantime: Option<usize>,
-    pub nonce: u32,
-    pub bits: String,
-    /// Optional since Bitcoin Knots 29.4.2.knots20260508 (knots#420), which stopped
-    /// reporting it for header-v2 blocks on the grounds that a BLAKE2b difficulty and
-    /// a SHA256d one are different units. On a BLAKE2b chain that is every block above
-    /// the activation, so as a required field this could not parse a header at all.
-    /// Skipped when absent rather than serialized as null, because this struct is
-    /// re-serialized to the client when a pruned block is rebuilt and a null where the
-    /// node sent nothing is a third shape nobody asked for.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub difficulty: Option<f64>,
-    /// What knots#420 reports in its place, carried so a client sees what the node
-    /// actually said. Fields absent from this struct are dropped on the way back out.
-    /// Named explicitly: this struct is `rename_all = "camelCase"`, and the node
-    /// sends `difficulty_blake2b`, not `difficultyBlake2b`.
-    #[serde(
-        rename = "difficulty_blake2b",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub difficulty_blake2b: Option<f64>,
-    pub chainwork: HexBytes,
-    pub n_tx: usize,
-    pub previousblockhash: Option<bitcoin::BlockHash>,
-    pub nextblockhash: Option<bitcoin::BlockHash>,
+    /// The node's other header fields, forwarded unchanged. Their names
+    /// differ between a v1 and a v2 header.
+    #[serde(flatten)]
+    pub fields: Map<String, Value>,
 }
 
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct GetBlockResult {
     #[serde(flatten)]
     pub header: GetBlockHeaderResult,
     pub size: usize,
-    pub strippedsize: Option<usize>,
+    pub strippedsize: usize,
     pub weight: usize,
     pub tx: Vec<bitcoin::Txid>,
 }
@@ -266,6 +233,83 @@ impl Serialize for DecodeRawTransaction {
 }
 
 #[derive(Debug)]
+pub(crate) struct GetDeploymentInfo;
+
+impl RpcMethod for GetDeploymentInfo {
+    type Params = (BlockHash,);
+    type Response = DeploymentInfo;
+
+    fn as_str(&self) -> &'static str {
+        "getdeploymentinfo"
+    }
+}
+
+impl Serialize for GetDeploymentInfo {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.as_str().serialize(serializer)
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub(crate) struct DeploymentInfo {
+    deployments: Deployments,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct Deployments {
+    segwit: Option<Deployment>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct Deployment {
+    active: bool,
+}
+
+impl DeploymentInfo {
+    /// Buried deployment status applies to the child of the queried block.
+    pub(crate) fn segwit_active_for_child(&self) -> bool {
+        self.deployments.segwit.as_ref().is_some_and(|s| s.active)
+    }
+}
+
+#[derive(Debug)]
+pub struct GetNetworkInfo;
+
+/// Only `localservices`. The proxy advertises the BLAKE2b service bit to peers
+/// exactly when the node itself does; see `NetworkParams::services`.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct NetworkInfo {
+    /// The node's own service bits, as 16 hex digits.
+    pub localservices: String,
+}
+
+impl RpcMethod for GetNetworkInfo {
+    type Params = [(); 0];
+    type Response = NetworkInfo;
+    fn as_str(&self) -> &'static str {
+        "getnetworkinfo"
+    }
+}
+impl Serialize for GetNetworkInfo {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.as_str().serialize(serializer)
+    }
+}
+impl<'de> Deserialize<'de> for GetNetworkInfo {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s: &'de str = Deserialize::deserialize(deserializer)?;
+        if s == Self.as_str() {
+            Ok(Self)
+        } else {
+            Err(serde::de::Error::invalid_value(
+                serde::de::Unexpected::Str(s),
+                &Self.as_str(),
+            ))
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct GetBlockchainInfo;
 
 /// Only the fields the proxy reads, for the same reason as `PeerInfo`: naming a
@@ -296,43 +340,6 @@ impl Serialize for GetBlockchainInfo {
     }
 }
 impl<'de> Deserialize<'de> for GetBlockchainInfo {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let s: &'de str = Deserialize::deserialize(deserializer)?;
-        if s == Self.as_str() {
-            Ok(Self)
-        } else {
-            Err(serde::de::Error::invalid_value(
-                serde::de::Unexpected::Str(s),
-                &Self.as_str(),
-            ))
-        }
-    }
-}
-
-#[derive(Debug)]
-pub struct GetNetworkInfo;
-
-/// Only `localservices`. The proxy advertises the BLAKE2b service bit to peers
-/// exactly when the node itself does; see `NetworkParams::services`.
-#[derive(Debug, Deserialize, Serialize)]
-pub struct NetworkInfo {
-    /// The node's own service bits, as 16 hex digits.
-    pub localservices: String,
-}
-
-impl RpcMethod for GetNetworkInfo {
-    type Params = [(); 0];
-    type Response = NetworkInfo;
-    fn as_str(&self) -> &'static str {
-        "getnetworkinfo"
-    }
-}
-impl Serialize for GetNetworkInfo {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.as_str().serialize(serializer)
-    }
-}
-impl<'de> Deserialize<'de> for GetNetworkInfo {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let s: &'de str = Deserialize::deserialize(deserializer)?;
         if s == Self.as_str() {
@@ -478,44 +485,6 @@ mod tests {
         assert!(info.signet_challenge.is_none());
     }
 
-    /// Knots 29.4.2.knots20260508 (knots#420) reports `difficulty_blake2b` for a
-    /// header-v2 block and omits `difficulty`. As a required field this could not
-    /// parse a single header on a BLAKE2b chain, and the proxy is in the RPC path
-    /// for every pruned node here.
-    #[test]
-    fn parses_a_header_without_difficulty() {
-        let header: super::GetBlockHeaderResult = serde_json::from_str(
-            r#"{
-              "hash": "0000000000000000a56a915d40e037c745b3c85b128b46a66d924468cbee43b9",
-              "confirmations": 1,
-              "height": 973329,
-              "version": -1610612736,
-              "versionHex": "a0000000",
-              "merkleroot": "578e22da1ca66f343029c9e95afa42e8ea34e1c407c57cb2f3e87f0073ae9362",
-              "time": 1758430000,
-              "mediantime": 1758429000,
-              "nonce": 1,
-              "bits": "1d00ffff",
-              "difficulty_blake2b": 1234.5,
-              "chainwork": "0000000000000000000000000000000000000000000000000000000100010001",
-              "nTx": 244
-            }"#,
-        )
-        .expect("a header-v2 block reports no difficulty");
-        assert_eq!(header.height, 973329);
-        assert!(header.difficulty.is_none());
-        assert_eq!(header.difficulty_blake2b, Some(1234.5));
-
-        // Re-serialized back to a client, neither field becomes an unasked-for null,
-        // and the one the node did send survives the round trip.
-        let out = serde_json::to_value(&header).expect("serializes");
-        assert!(out.get("difficulty").is_none());
-        assert_eq!(
-            out.get("difficulty_blake2b").and_then(|v| v.as_f64()),
-            Some(1234.5)
-        );
-    }
-
     /// Core reports -1 confirmations for a header that is not on the main
     /// chain. This was `u32`, so a reorged-out block surfaced as "can't be
     /// parsed as json" from whichever call happened to ask.
@@ -541,6 +510,53 @@ mod tests {
         )
         .expect("a stale header must parse");
         assert_eq!(header.confirmations, -1);
+    }
+
+    #[test]
+    fn reads_the_childs_segwit_status() {
+        for (json, active) in [
+            (
+                r#"{"deployments":{"segwit":{"active":true,"height":21}}}"#,
+                true,
+            ),
+            (
+                r#"{"deployments":{"segwit":{"active":false,"height":21}}}"#,
+                false,
+            ),
+            (r#"{"deployments":{}}"#, false),
+        ] {
+            let info: super::DeploymentInfo = serde_json::from_str(json).unwrap();
+            assert_eq!(info.segwit_active_for_child(), active);
+        }
+    }
+
+    #[test]
+    fn verbose_block_keeps_knots_v2_header_fields() {
+        let header_json = serde_json::json!({
+            "confirmations": 7,
+            "time": 1787000000,
+            "header_version": 2,
+            "difficulty_blake2b": 4096.0,
+            "nonce2": "00000000",
+            "txcount": 1
+        });
+        let header: super::GetBlockHeaderResult =
+            serde_json::from_value(header_json.clone()).unwrap();
+        assert_eq!(header.confirmations, 7);
+        assert_eq!(header.time, 1787000000);
+        let result = serde_json::to_value(super::GetBlockResult {
+            header,
+            size: 300,
+            strippedsize: 300,
+            weight: 1200,
+            tx: vec![],
+        })
+        .unwrap();
+        for (key, value) in header_json.as_object().unwrap() {
+            assert_eq!(result.get(key), Some(value));
+        }
+        assert!(result.get("difficulty").is_none());
+        assert_eq!(result["strippedsize"], 300);
     }
 
     /// The single-string `warnings` of Core 27 and earlier, and the `softforks`
